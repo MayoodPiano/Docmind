@@ -50,6 +50,7 @@ def process_file(uploaded_file):
 
         for chunk in chunks:
             chunk.metadata["file_hash"] = file_hash
+            chunk.metadata["source"] = uploaded_file.name
 
         ids = [f"{file_hash}_{i}" for i in range(len(chunks))]
         vector_store.add_documents(documents=chunks, ids=ids)

@@ -2,10 +2,46 @@ import streamlit as st
 from langchain_ollama.llms import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
 from vector import process_file
-import pandas as pd
 
-st.title('Welcome to Docmind')
-st.text('This helps you look throught the document you shared locally')
+st.set_page_config(page_title="Docmind", page_icon="📄", layout="centered")
+
+st.markdown(
+    """
+    <style>
+    .docmind-header {
+        padding: 1.25rem 1.5rem;
+        border-radius: 12px;
+        background: linear-gradient(135deg, #16233a 0%, #0f172a 100%);
+        border: 1px solid #232b3d;
+        margin-bottom: 1.5rem;
+    }
+    .docmind-header h1 {
+        margin: 0;
+        font-size: 1.8rem;
+    }
+    .docmind-header p {
+        margin: 0.35rem 0 0 0;
+        color: #8b98ac;
+        font-size: 0.95rem;
+    }
+    .docmind-source {
+        display: inline-block;
+        background: rgba(45, 212, 191, 0.12);
+        color: #2dd4bf;
+        border: 1px solid rgba(45, 212, 191, 0.35);
+        border-radius: 999px;
+        padding: 0.15rem 0.65rem;
+        font-size: 0.78rem;
+        margin: 0.5rem 0.35rem 0 0;
+    }
+    </style>
+    <div class="docmind-header">
+        <h1>📄 Docmind</h1>
+        <p>Ask questions about your own documents — answers grounded only in what you upload.</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 model = OllamaLLM(model="llama3.1:8b", temperature=0)
 
@@ -20,18 +56,62 @@ Here is the question to answer: {question}
 prompt = ChatPromptTemplate.from_template(template)
 chain = prompt | model
 
-uploaded_file = st.file_uploader("Upload your file here", type = ["csv", "pdf"])
+
+def _source_label(doc, fallback_name):
+    filename = doc.metadata.get("source", fallback_name)
+    if "page" in doc.metadata:
+        return f"{filename} · page {doc.metadata['page'] + 1}"
+    if "row" in doc.metadata:
+        return f"{filename} · row {doc.metadata['row'] + 1}"
+    return filename
+
+
+with st.sidebar:
+    st.subheader("📎 Upload a document")
+    uploaded_file = st.file_uploader(
+        "Upload your file here", type=["csv", "pdf"], label_visibility="collapsed"
+    )
+    if uploaded_file:
+        st.success(f"Ready: {uploaded_file.name}")
+
+if "messages" not in st.session_state:
+    st.session_state.messages = []
+
+for message in st.session_state.messages:
+    with st.chat_message(message["role"]):
+        st.write(message["content"])
+        for source in message.get("sources", []):
+            st.markdown(f'<span class="docmind-source">{source}</span>', unsafe_allow_html=True)
 
 if uploaded_file:
     retriever = process_file(uploaded_file)
 
-    question = st.text_input("Ask a question: ")
+    question = st.chat_input("Ask a question about your document")
 
     if question:
+        st.session_state.messages.append({"role": "user", "content": question})
+        with st.chat_message("user"):
+            st.write(question)
+
         retrieved_docs = retriever.invoke(question)
         reviews = "\n\n".join(doc.page_content for doc in retrieved_docs)
         result = chain.invoke({"reviews": reviews, "question": question})
-        st.write(result)
 
-    # df = pd.read_csv(uploaded_file)
-    # st.write(df.describe())
+        sources = []
+        seen = set()
+        for doc in retrieved_docs:
+            label = _source_label(doc, uploaded_file.name)
+            if label not in seen:
+                seen.add(label)
+                sources.append(label)
+
+        with st.chat_message("assistant"):
+            st.write(result)
+            for source in sources:
+                st.markdown(f'<span class="docmind-source">{source}</span>', unsafe_allow_html=True)
+
+        st.session_state.messages.append(
+            {"role": "assistant", "content": result, "sources": sources}
+        )
+else:
+    st.info("Upload a PDF or CSV in the sidebar to get started.")
