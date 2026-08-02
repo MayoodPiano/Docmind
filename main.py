@@ -42,6 +42,7 @@ while True:
         print("you have quit")
         break
 
-    reviews = retriever.invoke(question)
+    retrieved_docs = retriever.invoke(question)
+    reviews = "\n\n".join(doc.page_content for doc in retrieved_docs)
     result = chain.invoke({"reviews": reviews, "question": question})
     print(result)

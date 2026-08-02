@@ -1,5 +1,15 @@
 # Docmind — Local RAG App
 
+## Priority order (important)
+1. Simplicity first. Reuse my existing code wherever it works.
+   Don't rebuild or restructure something that isn't broken.
+2. Minimum viable first. Get the core app working before adding
+   tooling like CI, pre-commit, or a full test suite — those come
+   later, as a separate deliberate step, not bundled into the first
+   build.
+3. When in doubt, ask before adding scope I didn't explicitly
+   request.
+
 ## What this project is
 A fully local, private document Q&A app. Upload PDF/CSV/TXT files,
 ask questions, get answers grounded ONLY in the uploaded documents.
