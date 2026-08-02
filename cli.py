@@ -2,7 +2,7 @@ import os
 
 from langchain_ollama.llms import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
-from vector import process_file, with_retry
+from rag_core import process_file, with_retry
 
 model = OllamaLLM(model="llama3.1:8b", temperature=0)
 
@@ -20,7 +20,7 @@ chain = prompt | model
 
 class _LocalFile:
     """Wraps a file on disk so it matches Streamlit's UploadedFile interface
-    (the interface vector.process_file expects: .name and .getvalue())."""
+    (the interface rag_core.process_file expects: .name and .getvalue())."""
 
     def __init__(self, path):
         self.name = os.path.basename(path)
@@ -32,7 +32,9 @@ class _LocalFile:
 
 
 file_path = input("Path to a PDF or CSV file: ")
-retriever = process_file(_LocalFile(file_path))
+retriever, truncation_message = process_file(_LocalFile(file_path))
+if truncation_message:
+    print(truncation_message)
 
 while True:
     print("\n\n-------------------------------------")

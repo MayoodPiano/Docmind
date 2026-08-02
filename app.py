@@ -1,7 +1,7 @@
 import streamlit as st
 from langchain_ollama.llms import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
-from vector import process_file, with_retry
+from rag_core import process_file, stream_with_retry, with_retry
 
 st.set_page_config(page_title="Docmind", page_icon="📄", layout="centered")
 
@@ -84,7 +84,15 @@ for message in st.session_state.messages:
             st.markdown(f'<span class="docmind-source">{source}</span>', unsafe_allow_html=True)
 
 if uploaded_file:
-    retriever = process_file(uploaded_file)
+    progress_bar = st.progress(0.0, text="Processing document...")
+
+    def _update_progress(done, total):
+        progress_bar.progress(done / total, text=f"Embedding batch {done} of {total}...")
+
+    retriever, truncation_message = process_file(uploaded_file, on_progress=_update_progress)
+    progress_bar.empty()
+    if truncation_message:
+        st.warning(truncation_message)
 
     question = st.chat_input("Ask a question about your document")
 
@@ -93,9 +101,9 @@ if uploaded_file:
         with st.chat_message("user"):
             st.write(question)
 
-        retrieved_docs = with_retry(lambda: retriever.invoke(question))
-        reviews = "\n\n".join(doc.page_content for doc in retrieved_docs)
-        result = with_retry(lambda: chain.invoke({"reviews": reviews, "question": question}))
+        with st.spinner("Thinking..."):
+            retrieved_docs = with_retry(lambda: retriever.invoke(question))
+            reviews = "\n\n".join(doc.page_content for doc in retrieved_docs)
 
         sources = []
         seen = set()
@@ -106,7 +114,11 @@ if uploaded_file:
                 sources.append(label)
 
         with st.chat_message("assistant"):
-            st.write(result)
+            result = st.write_stream(
+                stream_with_retry(
+                    lambda: chain.stream({"reviews": reviews, "question": question})
+                )
+            )
             for source in sources:
                 st.markdown(f'<span class="docmind-source">{source}</span>', unsafe_allow_html=True)
 

@@ -1,0 +1,159 @@
+# Imported all the relevant libraires ill need
+from langchain_ollama import OllamaEmbeddings
+from langchain_chroma import Chroma
+from langchain_community.document_loaders import CSVLoader, PyPDFLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+import hashlib
+import os
+import tempfile
+import time
+
+# nomic-embed-text is the only embedding model that should be resident
+# alongside llama3.1:8b under the 8GB VRAM limit (see claude.md).
+embeddings = OllamaEmbeddings(model="nomic-embed-text")
+
+db_location = "./chrome_lanchain_db"
+
+# Two separate constraints on batch size:
+# 1. Chroma's underlying insert has a hard limit around 5461 items per
+#    call (chromadb's default max_batch_size) - exceeding it raises.
+# 2. On this machine, single embed calls above ~200 texts reliably crash
+#    Ollama's GPU runner subprocess (not just slow - retrying the same
+#    oversized batch fails identically every time). Measured directly:
+#    100/150/175/200 texts succeeded repeatedly and quickly (~70-85
+#    texts/sec); 250/500/1000/2000 failed every time, even against an
+#    already-warm runner. 200 is the largest size confirmed safe.
+INGEST_BATCH_SIZE = 200
+
+# Simple safety cap: a CSV far larger than this would take an excessively
+# long time to embed row-by-row. Just process the first N rows rather than
+# the whole file - no attempt to sample "smartly" or summarize the rest.
+MAX_CSV_ROWS = 100_000
+
+
+def with_retry(func, attempts=5, delay=3):
+    """Retries an Ollama-backed call a few times before giving up.
+
+    Ollama spins up a separate llama-server subprocess per model on an
+    ephemeral port; on this machine that subprocess's GPU/CUDA init is
+    occasionally flaky ("GPU discovery watchdog timed out" in Ollama's own
+    logs), causing a transient connection-refused error. Observed failures
+    cluster in rapid bursts of a few hundred ms to a few seconds, so this
+    needs a handful of attempts with real backoff to reliably ride out.
+    """
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            return func()
+        except Exception as e:
+            last_error = e
+            if attempt < attempts - 1:
+                time.sleep(delay * (attempt + 1))
+    raise last_error
+
+
+def warm_up_embeddings():
+    """Forces the nomic-embed-text runner to fully load before real work
+    starts, with generous retries on this cheap call. Ingestion later hits
+    the same flaky GPU-discovery path but on a much more expensive batch -
+    warming up first means a cold-start failure costs one tiny retry loop
+    instead of losing progress on a real batch.
+    """
+    with_retry(lambda: embeddings.embed_query("warmup"), attempts=8, delay=3)
+
+
+def stream_with_retry(make_stream, attempts=3, delay=2):
+    """Same idea as with_retry, but for a streaming call.
+
+    make_stream is a zero-arg callable that returns a fresh generator each
+    time it's called. If the connection fails before any chunk is yielded,
+    it's safe to retry from scratch. A failure after partial output has
+    already been yielded is not retried further (would duplicate text).
+    """
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            yielded_any = False
+            for chunk in make_stream():
+                yielded_any = True
+                yield chunk
+            return
+        except Exception as e:
+            last_error = e
+            if yielded_any or attempt == attempts - 1:
+                raise
+            time.sleep(delay * (attempt + 1))
+    raise last_error
+
+
+def process_file(uploaded_file, on_progress=None):
+    """on_progress, if given, is called as on_progress(done, total) after
+    each ingestion batch completes, so a UI can show real progress on
+    large files instead of a plain indefinite spinner.
+
+    Returns (retriever, truncation_message). truncation_message is a
+    user-facing string if a CSV exceeded MAX_CSV_ROWS and was capped,
+    otherwise None.
+    """
+    content = uploaded_file.getvalue()
+    file_hash = hashlib.sha256(content).hexdigest()
+
+    vector_store = Chroma(
+        collection_name="docmind",
+        persist_directory=db_location,
+        embedding_function=embeddings,
+    )
+
+    truncation_message = None
+
+    # Skip re-embedding if this exact file content is already ingested.
+    already_ingested = vector_store.get(where={"file_hash": file_hash}, limit=1)
+    if not already_ingested["ids"]:
+        suffix = os.path.splitext(uploaded_file.name)[1].lower()
+
+        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+            tmp.write(content)
+            tmp_path = tmp.name
+
+        try:
+            if suffix == ".csv":
+                loader = CSVLoader(file_path=tmp_path, encoding="utf-8")
+            elif suffix == ".pdf":
+                loader = PyPDFLoader(tmp_path)
+            else:
+                raise ValueError(f"Unsupported file type: {suffix}")
+
+            documents = loader.load()
+        finally:
+            os.remove(tmp_path)
+
+        if suffix == ".csv" and len(documents) > MAX_CSV_ROWS:
+            truncation_message = (
+                f"This file is very large ({len(documents)} rows) - only "
+                f"the first {MAX_CSV_ROWS} rows will be processed."
+            )
+            documents = documents[:MAX_CSV_ROWS]
+
+        splitter = RecursiveCharacterTextSplitter(chunk_size=2000, chunk_overlap=200)
+        chunks = splitter.split_documents(documents)
+
+        for chunk in chunks:
+            chunk.metadata["file_hash"] = file_hash
+            chunk.metadata["source"] = uploaded_file.name
+
+        warm_up_embeddings()
+
+        ids = [f"{file_hash}_{i}" for i in range(len(chunks))]
+        total_batches = (len(chunks) + INGEST_BATCH_SIZE - 1) // INGEST_BATCH_SIZE
+        for batch_num, start in enumerate(range(0, len(chunks), INGEST_BATCH_SIZE), start=1):
+            batch_chunks = chunks[start : start + INGEST_BATCH_SIZE]
+            batch_ids = ids[start : start + INGEST_BATCH_SIZE]
+            with_retry(
+                lambda bc=batch_chunks, bi=batch_ids: vector_store.add_documents(
+                    documents=bc, ids=bi
+                )
+            )
+            if on_progress:
+                on_progress(batch_num, total_batches)
+
+    return vector_store.as_retriever(search_kwargs={"k": 4}), truncation_message
