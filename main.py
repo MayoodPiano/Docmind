@@ -2,7 +2,7 @@ import os
 
 from langchain_ollama.llms import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
-from vector import process_file
+from vector import process_file, with_retry
 
 model = OllamaLLM(model="llama3.1:8b", temperature=0)
 
@@ -42,7 +42,7 @@ while True:
         print("you have quit")
         break
 
-    retrieved_docs = retriever.invoke(question)
+    retrieved_docs = with_retry(lambda: retriever.invoke(question))
     reviews = "\n\n".join(doc.page_content for doc in retrieved_docs)
-    result = chain.invoke({"reviews": reviews, "question": question})
+    result = with_retry(lambda: chain.invoke({"reviews": reviews, "question": question}))
     print(result)

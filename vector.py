@@ -6,12 +6,33 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 import hashlib
 import os
 import tempfile
+import time
 
 # nomic-embed-text is the only embedding model that should be resident
 # alongside llama3.1:8b under the 8GB VRAM limit (see claude.md).
 embeddings = OllamaEmbeddings(model="nomic-embed-text")
 
 db_location = "./chrome_lanchain_db"
+
+
+def with_retry(func, attempts=3, delay=2):
+    """Retries an Ollama-backed call a few times before giving up.
+
+    Ollama spins up a separate llama-server subprocess per model on an
+    ephemeral port; on this machine that subprocess's GPU/CUDA init is
+    occasionally flaky, causing a transient connection-refused error on
+    the first call. Retrying with a short backoff resolves it without
+    needing a code fix (see the "actively refused ... /tokenize" issue).
+    """
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            return func()
+        except Exception as e:
+            last_error = e
+            if attempt < attempts - 1:
+                time.sleep(delay * (attempt + 1))
+    raise last_error
 
 
 def process_file(uploaded_file):
@@ -53,6 +74,6 @@ def process_file(uploaded_file):
             chunk.metadata["source"] = uploaded_file.name
 
         ids = [f"{file_hash}_{i}" for i in range(len(chunks))]
-        vector_store.add_documents(documents=chunks, ids=ids)
+        with_retry(lambda: vector_store.add_documents(documents=chunks, ids=ids))
 
     return vector_store.as_retriever(search_kwargs={"k": 4})

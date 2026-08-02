@@ -1,7 +1,7 @@
 import streamlit as st
 from langchain_ollama.llms import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
-from vector import process_file
+from vector import process_file, with_retry
 
 st.set_page_config(page_title="Docmind", page_icon="📄", layout="centered")
 
@@ -93,9 +93,9 @@ if uploaded_file:
         with st.chat_message("user"):
             st.write(question)
 
-        retrieved_docs = retriever.invoke(question)
+        retrieved_docs = with_retry(lambda: retriever.invoke(question))
         reviews = "\n\n".join(doc.page_content for doc in retrieved_docs)
-        result = chain.invoke({"reviews": reviews, "question": question})
+        result = with_retry(lambda: chain.invoke({"reviews": reviews, "question": question}))
 
         sources = []
         seen = set()
