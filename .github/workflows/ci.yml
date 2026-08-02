@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  quality:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Install dependencies
+        run: uv sync --all-groups
+
+      - name: Ruff lint
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: mypy
+        run: uv run mypy .
+
+      - name: bandit
+        run: uv run bandit -c pyproject.toml -r .
+
+      - name: pip-audit
+        # PYSEC-2026-311 / CVE-2026-45829 is a pre-auth RCE in the Chroma
+        # *server* HTTP API with trust_remote_code=True. This app only uses
+        # Chroma as an embedded local client with no server exposed, and no
+        # fix version exists yet. Revisit once a patched chromadb ships.
+        run: uv run pip-audit --ignore-vuln PYSEC-2026-311
+
+      - name: pytest
+        run: uv run pytest --cov --cov-report=term-missing
