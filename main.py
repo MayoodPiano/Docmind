@@ -1,0 +1,47 @@
+import os
+
+from langchain_ollama.llms import OllamaLLM
+from langchain_core.prompts import ChatPromptTemplate
+from vector import process_file
+
+model = OllamaLLM(model="llama3.1:8b", temperature=0)
+
+template = """
+Only Answer the questions provided from the Document shared,
+
+Here are some relevant reviews: {reviews}
+
+Here is the question to answer: {question}
+"""
+
+prompt = ChatPromptTemplate.from_template(template)
+chain = prompt | model
+
+
+class _LocalFile:
+    """Wraps a file on disk so it matches Streamlit's UploadedFile interface
+    (the interface vector.process_file expects: .name and .getvalue())."""
+
+    def __init__(self, path):
+        self.name = os.path.basename(path)
+        with open(path, "rb") as f:
+            self._content = f.read()
+
+    def getvalue(self):
+        return self._content
+
+
+file_path = input("Path to a PDF or CSV file: ")
+retriever = process_file(_LocalFile(file_path))
+
+while True:
+    print("\n\n-------------------------------------")
+    question = input("ask your question (q to quit): ")
+    print("\n\n")
+    if question == "q":
+        print("you have quit")
+        break
+
+    reviews = retriever.invoke(question)
+    result = chain.invoke({"reviews": reviews, "question": question})
+    print(result)
