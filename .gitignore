@@ -3,6 +3,9 @@ __pycache__/
 *.py[codz]
 *$py.class
 
+# Local Chroma vector store
+chrome_lanchain_db/
+
 # C extensions
 *.so
 
