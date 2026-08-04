@@ -1,6 +1,6 @@
 # Docmind
 
-A private document Q&A app. Upload a PDF, CSV, or TXT file and ask questions about it in a chat window. Answers are grounded only in the file you uploaded — if the answer isn't in there, it says so instead of guessing. Everything runs locally via [Ollama](https://ollama.com); your files never leave your computer.
+A private document Q&A app. Upload a PDF, CSV file and ask questions about it in a chat window. Answers are grounded only in the file you uploaded — if the answer isn't in there, it says so instead of guessing. Everything runs locally via [Ollama](https://ollama.com); your files never leave your computer.
 
 ## Run it
 
