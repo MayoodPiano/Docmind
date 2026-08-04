@@ -31,6 +31,13 @@ INGEST_BATCH_SIZE = 200
 # the whole file - no attempt to sample "smartly" or summarize the rest.
 MAX_CSV_ROWS = 100_000
 
+# chromadb's SQLite backend has a hard limit on how many bind variables a
+# single query can use. Fetching or deleting all chunk ids for a large file
+# (tens of thousands) in one unfiltered call hits "too many SQL variables" -
+# confirmed directly against a real 54k-row file. Page through results in
+# small chunks instead of asking for everything at once.
+CHROMA_PAGE_SIZE = 300
+
 # claude.md's grounding contract: below this cosine similarity, treat the
 # question as unanswerable from the uploaded document rather than letting
 # the model improvise from general knowledge.
@@ -99,6 +106,32 @@ def stream_with_retry(make_stream, attempts=3, delay=2):
     raise last_error
 
 
+def _get_all_ids(vector_store, file_hash):
+    """Fetches every chunk id for a file_hash, paged to stay under
+    chromadb's SQL-variable limit rather than one unbounded get()."""
+    ids = []
+    offset = 0
+    while True:
+        page = vector_store.get(
+            where={"file_hash": file_hash},
+            limit=CHROMA_PAGE_SIZE,
+            offset=offset,
+            include=[],
+        )
+        page_ids = page["ids"]
+        ids.extend(page_ids)
+        if len(page_ids) < CHROMA_PAGE_SIZE:
+            return ids
+        offset += CHROMA_PAGE_SIZE
+
+
+def _delete_ids(vector_store, ids):
+    """Deletes ids in small batches, same SQL-variable-limit reason as
+    _get_all_ids."""
+    for start in range(0, len(ids), CHROMA_PAGE_SIZE):
+        vector_store.delete(ids=ids[start : start + CHROMA_PAGE_SIZE])
+
+
 def _load_documents(tmp_path, suffix):
     """Loads a temp file into Documents. CSV is read lazily and capped at
     MAX_CSV_ROWS + 1 rows, so a huge CSV never gets fully parsed into memory
@@ -165,10 +198,10 @@ def process_file(uploaded_file, on_progress=None):
     # silently serve an incomplete document forever. Instead, compare the
     # full expected ID set against what's actually stored, and redo the
     # whole ingestion if anything is missing.
-    existing = vector_store.get(where={"file_hash": file_hash})
-    if set(existing["ids"]) != set(ids):
-        if existing["ids"]:
-            vector_store.delete(ids=existing["ids"])
+    existing_ids = _get_all_ids(vector_store, file_hash)
+    if set(existing_ids) != set(ids):
+        if existing_ids:
+            _delete_ids(vector_store, existing_ids)
 
         warm_up_embeddings()
 
