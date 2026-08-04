@@ -1,9 +1,10 @@
 # Imported all the relevant libraires ill need
 from langchain_ollama import OllamaEmbeddings
 from langchain_chroma import Chroma
-from langchain_community.document_loaders import CSVLoader, PyPDFLoader
+from langchain_community.document_loaders import CSVLoader, PyPDFLoader, TextLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 import hashlib
+import itertools
 import os
 import tempfile
 import time
@@ -29,6 +30,18 @@ INGEST_BATCH_SIZE = 200
 # long time to embed row-by-row. Just process the first N rows rather than
 # the whole file - no attempt to sample "smartly" or summarize the rest.
 MAX_CSV_ROWS = 100_000
+
+# claude.md's grounding contract: below this cosine similarity, treat the
+# question as unanswerable from the uploaded document rather than letting
+# the model improvise from general knowledge.
+SIMILARITY_THRESHOLD = 0.5
+INSUFFICIENT_DATA_MESSAGE = "Insufficient data in the provided documents."
+
+_LOADERS = {
+    ".csv": CSVLoader,
+    ".pdf": PyPDFLoader,
+    ".txt": TextLoader,
+}
 
 
 def with_retry(func, attempts=5, delay=3):
@@ -86,6 +99,28 @@ def stream_with_retry(make_stream, attempts=3, delay=2):
     raise last_error
 
 
+def _load_documents(tmp_path, suffix):
+    """Loads a temp file into Documents. CSV is read lazily and capped at
+    MAX_CSV_ROWS + 1 rows, so a huge CSV never gets fully parsed into memory
+    just to be truncated afterward - work is bounded up front."""
+    if suffix == ".csv":
+        loader = CSVLoader(file_path=tmp_path, encoding="utf-8")
+        documents = list(itertools.islice(loader.lazy_load(), MAX_CSV_ROWS + 1))
+        truncation_message = None
+        if len(documents) > MAX_CSV_ROWS:
+            truncation_message = (
+                f"This file is very large - only the first {MAX_CSV_ROWS} "
+                f"rows will be processed."
+            )
+            documents = documents[:MAX_CSV_ROWS]
+        return documents, truncation_message
+
+    loader_cls = _LOADERS.get(suffix)
+    if loader_cls is None:
+        raise ValueError(f"Unsupported file type: {suffix}")
+    return loader_cls(tmp_path).load(), None
+
+
 def process_file(uploaded_file, on_progress=None):
     """on_progress, if given, is called as on_progress(done, total) after
     each ingestion batch completes, so a UI can show real progress on
@@ -97,53 +132,46 @@ def process_file(uploaded_file, on_progress=None):
     """
     content = uploaded_file.getvalue()
     file_hash = hashlib.sha256(content).hexdigest()
+    suffix = os.path.splitext(uploaded_file.name)[1].lower()
 
     vector_store = Chroma(
         collection_name="docmind",
         persist_directory=db_location,
         embedding_function=embeddings,
+        collection_configuration={"hnsw": {"space": "cosine"}},
     )
 
-    truncation_message = None
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(content)
+        tmp_path = tmp.name
 
-    # Skip re-embedding if this exact file content is already ingested.
-    already_ingested = vector_store.get(where={"file_hash": file_hash}, limit=1)
-    if not already_ingested["ids"]:
-        suffix = os.path.splitext(uploaded_file.name)[1].lower()
+    try:
+        documents, truncation_message = _load_documents(tmp_path, suffix)
+    finally:
+        os.remove(tmp_path)
 
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
-            tmp.write(content)
-            tmp_path = tmp.name
+    splitter = RecursiveCharacterTextSplitter(chunk_size=2000, chunk_overlap=200)
+    chunks = splitter.split_documents(documents)
 
-        try:
-            if suffix == ".csv":
-                loader = CSVLoader(file_path=tmp_path, encoding="utf-8")
-            elif suffix == ".pdf":
-                loader = PyPDFLoader(tmp_path)
-            else:
-                raise ValueError(f"Unsupported file type: {suffix}")
+    for chunk in chunks:
+        chunk.metadata["file_hash"] = file_hash
+        chunk.metadata["source"] = uploaded_file.name
 
-            documents = loader.load()
-        finally:
-            os.remove(tmp_path)
+    ids = [f"{file_hash}_{i}" for i in range(len(chunks))]
 
-        if suffix == ".csv" and len(documents) > MAX_CSV_ROWS:
-            truncation_message = (
-                f"This file is very large ({len(documents)} rows) - only "
-                f"the first {MAX_CSV_ROWS} rows will be processed."
-            )
-            documents = documents[:MAX_CSV_ROWS]
-
-        splitter = RecursiveCharacterTextSplitter(chunk_size=2000, chunk_overlap=200)
-        chunks = splitter.split_documents(documents)
-
-        for chunk in chunks:
-            chunk.metadata["file_hash"] = file_hash
-            chunk.metadata["source"] = uploaded_file.name
+    # A prior ingestion attempt may have crashed partway through (this file
+    # type has hit real GPU-runner crashes mid-batch). Checking for "any
+    # chunk with this hash" would treat that partial state as complete and
+    # silently serve an incomplete document forever. Instead, compare the
+    # full expected ID set against what's actually stored, and redo the
+    # whole ingestion if anything is missing.
+    existing = vector_store.get(where={"file_hash": file_hash})
+    if set(existing["ids"]) != set(ids):
+        if existing["ids"]:
+            vector_store.delete(ids=existing["ids"])
 
         warm_up_embeddings()
 
-        ids = [f"{file_hash}_{i}" for i in range(len(chunks))]
         total_batches = (len(chunks) + INGEST_BATCH_SIZE - 1) // INGEST_BATCH_SIZE
         for batch_num, start in enumerate(range(0, len(chunks), INGEST_BATCH_SIZE), start=1):
             batch_chunks = chunks[start : start + INGEST_BATCH_SIZE]
@@ -156,4 +184,8 @@ def process_file(uploaded_file, on_progress=None):
             if on_progress:
                 on_progress(batch_num, total_batches)
 
-    return vector_store.as_retriever(search_kwargs={"k": 4}), truncation_message
+    retriever = vector_store.as_retriever(
+        search_type="similarity_score_threshold",
+        search_kwargs={"k": 4, "score_threshold": SIMILARITY_THRESHOLD},
+    )
+    return retriever, truncation_message

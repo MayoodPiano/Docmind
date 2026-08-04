@@ -3,5 +3,5 @@ langchain-ollama
 langchain-chroma
 langchain-community
 pandas
-pypdf
+pypdf>=6.14.2
 streamlit

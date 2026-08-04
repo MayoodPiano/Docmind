@@ -1,7 +1,9 @@
+import html
+
 import streamlit as st
 from langchain_ollama.llms import OllamaLLM
 from langchain_core.prompts import ChatPromptTemplate
-from rag_core import process_file, stream_with_retry, with_retry
+from rag_core import INSUFFICIENT_DATA_MESSAGE, process_file, stream_with_retry, with_retry
 
 st.set_page_config(page_title="Docmind", page_icon="📄", layout="centered")
 
@@ -60,16 +62,18 @@ chain = prompt | model
 def _source_label(doc, fallback_name):
     filename = doc.metadata.get("source", fallback_name)
     if "page" in doc.metadata:
-        return f"{filename} · page {doc.metadata['page'] + 1}"
-    if "row" in doc.metadata:
-        return f"{filename} · row {doc.metadata['row'] + 1}"
-    return filename
+        label = f"{filename} · page {doc.metadata['page'] + 1}"
+    elif "row" in doc.metadata:
+        label = f"{filename} · row {doc.metadata['row'] + 1}"
+    else:
+        label = filename
+    return html.escape(label, quote=True)
 
 
 with st.sidebar:
     st.subheader("📎 Upload a document")
     uploaded_file = st.file_uploader(
-        "Upload your file here", type=["csv", "pdf"], label_visibility="collapsed"
+        "Upload your file here", type=["csv", "pdf", "txt"], label_visibility="collapsed"
     )
     if uploaded_file:
         st.success(f"Ready: {uploaded_file.name}")
@@ -103,27 +107,30 @@ if uploaded_file:
 
         with st.spinner("Thinking..."):
             retrieved_docs = with_retry(lambda: retriever.invoke(question))
-            reviews = "\n\n".join(doc.page_content for doc in retrieved_docs)
 
         sources = []
-        seen = set()
-        for doc in retrieved_docs:
-            label = _source_label(doc, uploaded_file.name)
-            if label not in seen:
-                seen.add(label)
-                sources.append(label)
-
         with st.chat_message("assistant"):
-            result = st.write_stream(
-                stream_with_retry(
-                    lambda: chain.stream({"reviews": reviews, "question": question})
+            if not retrieved_docs:
+                result = INSUFFICIENT_DATA_MESSAGE
+                st.write(result)
+            else:
+                reviews = "\n\n".join(doc.page_content for doc in retrieved_docs)
+                result = st.write_stream(
+                    stream_with_retry(
+                        lambda: chain.stream({"reviews": reviews, "question": question})
+                    )
                 )
-            )
-            for source in sources:
-                st.markdown(f'<span class="docmind-source">{source}</span>', unsafe_allow_html=True)
+                seen = set()
+                for doc in retrieved_docs:
+                    label = _source_label(doc, uploaded_file.name)
+                    if label not in seen:
+                        seen.add(label)
+                        sources.append(label)
+                for source in sources:
+                    st.markdown(f'<span class="docmind-source">{source}</span>', unsafe_allow_html=True)
 
         st.session_state.messages.append(
             {"role": "assistant", "content": result, "sources": sources}
         )
 else:
-    st.info("Upload a PDF or CSV in the sidebar to get started.")
+    st.info("Upload a PDF, CSV, or TXT file in the sidebar to get started.")
