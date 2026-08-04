@@ -184,8 +184,15 @@ def process_file(uploaded_file, on_progress=None):
             if on_progress:
                 on_progress(batch_num, total_batches)
 
+    # All uploads share one Chroma collection, so without this filter a
+    # query would search every previously uploaded file too, not just the
+    # one currently active - retrieval must stay scoped to this file_hash.
     retriever = vector_store.as_retriever(
         search_type="similarity_score_threshold",
-        search_kwargs={"k": 4, "score_threshold": SIMILARITY_THRESHOLD},
+        search_kwargs={
+            "k": 4,
+            "score_threshold": SIMILARITY_THRESHOLD,
+            "filter": {"file_hash": file_hash},
+        },
     )
     return retriever, truncation_message
